@@ -40,6 +40,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #8ab4ff}
 #speed{font-size:30px;font-weight:800;min-width:64px;text-align:center;line-height:1}
 #speed small{display:block;font-size:11px;font-weight:400;color:#9fb0d0}
 #speed.over{color:#ff5a52}
+#cam{font-weight:700;color:#ffd24a;white-space:nowrap}
 #recenter{position:fixed;right:14px;bottom:190px;z-index:6;background:#2f7cf6;font-weight:600;box-shadow:0 4px 14px #0008}
 </style>
 </head>
@@ -90,6 +91,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #8ab4ff}
       <div id="limit" hidden aria-label="Speed limit"></div>
       <div id="speed" aria-label="Your speed">0<small>km/h</small></div>
       <div style="flex:1"><b id="eta" style="font-size:22px"></b><br><small id="rem"></small></div>
+      <div id="cam" hidden aria-label="Next speed camera"></div>
     </div>
     <div class="row">
       <button id="share">Share ETA</button>
@@ -149,6 +151,28 @@ function parseSections(sections, cum) {
     i0: s.startPointIndex, i1: s.endPointIndex, v: s.maxSpeedLimitInKmh, mag: s.magnitudeOfDelay || 0, delay: s.delayInSeconds || 0 }));
   return { limits: all.filter(s => /speed/i.test(s.type) && s.v), jams: all.filter(s => /traffic/i.test(s.type)) };
 }
+// Fixed speed cameras that sit on this route (close to its line), with their distance along it.
+// list items are [lon, lat, limitKmhOr0]. A camera on the far carriageway of a narrow road can still match.
+const CAM_REACH = 25; // metres from the route line
+function camsOnRoute(list, r) {
+  let w = 180, e = -180, s = 90, n = -90;
+  for (const p of r.pts) { if (p[0] < w) w = p[0]; if (p[0] > e) e = p[0]; if (p[1] < s) s = p[1]; if (p[1] > n) n = p[1]; }
+  const pad = 0.001, out = [];
+  for (const c of list) {
+    if (c[0] < w - pad || c[0] > e + pad || c[1] < s - pad || c[1] > n + pad) continue;
+    const m = nearest(r.pts, r.cum, c);
+    if (m.dist < CAM_REACH) out.push({ along: m.along, pos: [c[0], c[1]], v: c[2] || 0 });
+  }
+  return out.sort((a, b) => a.along - b.along);
+}
+// Prefer English names on the map (then Latin script, then the local name) so labels match the spoken directions.
+// TomTom's vector tiles carry every translation as name_<language>; the stock style shows only the local one.
+function englishLabels(style) {
+  const en = ['coalesce', ['get', 'name_en'], ['get', 'name_ngt-Latn'], ['get', 'name']];
+  const swap = x => Array.isArray(x) ? (x.length === 2 && x[0] === 'get' && x[1] === 'name' ? en : x.map(swap)) : (x === '{name}' ? en : x);
+  for (const l of style.layers || []) if (l.type === 'symbol' && l.layout && l.layout['text-field'] != null) l.layout['text-field'] = swap(l.layout['text-field']);
+  return style;
+}
 const fmtDur = s => { const m = Math.round(s / 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
 const fmtDist = m => m >= 1000 ? (m / 1000).toFixed(m < 10000 ? 1 : 0) + ' km' : Math.max(10, Math.round(m / 10) * 10) + ' m';
 const clock = s => new Date(Date.now() + s * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -165,6 +189,13 @@ if (location.hash === '#test') { // self-check: open index.html#test and read th
     { sectionType: 'TRAFFIC', startPointIndex: 1, endPointIndex: 2, magnitudeOfDelay: 3, delayInSeconds: 240 }], cum);
   console.assert(s.limits.length === 1 && s.limits[0].v === 80 && s.limits[0].b === cum[1], 'limits', s);
   console.assert(s.jams.length === 1 && s.jams[0].a === cum[1] && s.jams[0].delay === 240, 'jams', s);
+  // one camera 11 m off the line, one 60 m off (other road), one far outside the route's box
+  const c = camsOnRoute([[55.285, 25.2001, 100], [55.275, 25.20055, 80], [55.4, 25.2, 0]], { pts, cum });
+  console.assert(c.length === 1 && c[0].v === 100 && Math.abs(c[0].along - cum[2] * 0.75) < 5, 'cameras', c);
+  const st = englishLabels({ layers: [{ type: 'symbol', layout: { 'text-field': ['get', 'name'] } }, { type: 'symbol', layout: { 'text-field': '{name}' } },
+    { type: 'symbol', layout: { 'text-field': ['concat', ['get', 'name'], '\n', ['get', 'sub_text']] } }, { type: 'symbol', layout: { 'text-field': ['get', 'ref'] } }, { type: 'line' }] });
+  const tf = i => JSON.stringify(st.layers[i].layout['text-field']);
+  console.assert(tf(0) === tf(1) && tf(0).includes('name_en') && tf(2).startsWith('["concat",["coalesce"') && tf(3) === '["get","ref"]', 'labels', st);
   console.log('selftest done');
 }
 
@@ -172,6 +203,9 @@ if (location.hash === '#test') { // self-check: open index.html#test and read th
 let key = store.get('ttkey', ''), map, marker;
 let pos = null, heading = null, speed = 0;
 let dest = null, routes = [], sel = 0, nav = null, muted = store.get('muted', false), simTimer = null, wake = null, follow = true;
+let vector = false; // true when the sharp vector map loaded; the basic picture map has its names baked in
+let cams = null; // camera list, null until cams.json has loaded
+function routeCams(r) { if (!r.cams && cams) r.cams = camsOnRoute(cams, r); return r.cams || []; }
 
 function toast(msg, ms = 3500) { const t = $('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => t.hidden = true, ms); }
 function say(msg) {
@@ -218,8 +252,8 @@ async function getRoutes(from, to, { alts = 2, minutesAhead = 0, head = null } =
 
 // ---------- map ----------
 function rasterStyle(night) { // fallback if the sharper vector map is not available for this key
-  const tiles = u => ({ type: 'raster', tiles: [`https://api.tomtom.com/${u}/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}`], tileSize: 256, attribution: '© TomTom' });
-  return { version: 8, sources: { base: tiles('map/1/tile/basic/' + (night ? 'night' : 'main')), flow: tiles('traffic/map/4/tile/flow/relative0'), inc: tiles('traffic/map/4/tile/incidents/s3') },
+  const tiles = (u, extra = '') => ({ type: 'raster', tiles: [`https://api.tomtom.com/${u}/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}${extra}`], tileSize: 256, attribution: '© TomTom' });
+  return { version: 8, sources: { base: tiles('map/1/tile/basic/' + (night ? 'night' : 'main'), '&language=en-GB'), flow: tiles('traffic/map/4/tile/flow/relative0'), inc: tiles('traffic/map/4/tile/incidents/s3') },
     layers: ['base', 'flow', 'inc'].map(id => ({ id, type: 'raster', source: id })) };
 }
 function addOverlay() { // our route lines, drawn on top of whichever map style loaded
@@ -231,18 +265,22 @@ function addOverlay() { // our route lines, drawn on top of whichever map style 
   map.addLayer({ id: 'sel', type: 'line', source: 'routes', filter: kind('sel'), layout: line, paint: { 'line-color': '#3b8cff', 'line-width': 7 } });
   map.addLayer({ id: 'jam', type: 'line', source: 'routes', filter: kind('jam'), layout: line,
     paint: { 'line-width': 7, 'line-color': ['match', ['get', 'mag'], 1, '#ffd24a', 2, '#ff9a3c', 3, '#e5433b', 4, '#7a1410', '#ff9a3c'] } });
+  map.addLayer({ id: 'cam', type: 'circle', source: 'routes', filter: kind('cam'), paint: { 'circle-radius': 7, 'circle-color': '#ffd24a', 'circle-stroke-color': '#111', 'circle-stroke-width': 2 } });
   map.addLayer({ id: 'pin', type: 'circle', source: 'routes', filter: kind('pin'), paint: { 'circle-radius': 9, 'circle-color': '#e5433b', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });
   if (routes.length || nav) drawRoutes(nav ? [nav] : routes, nav ? 0 : sel);
 }
-function initMap() {
+async function initMap() {
   const night = matchMedia('(prefers-color-scheme: dark)').matches, t = night ? 'dark' : 'light';
-  map = new maplibregl.Map({
-    container: 'map', center: [55.27, 25.2], zoom: 10, attributionControl: { compact: true },
-    style: `https://api.tomtom.com/maps/orbis/assets/styles/0.*/style?key=${encodeURIComponent(key)}&apiVersion=1&map=basic_street-${t}&trafficFlow=flow_relative-${t}&trafficIncidents=incidents_${t}`
-  });
-  let ready = false, fellBack = false;
-  map.on('style.load', () => { ready = true; addOverlay(); });
-  map.on('error', () => { if (!ready && !fellBack) { fellBack = true; map.setStyle(rasterStyle(night)); } });
+  // Arabic needs this plugin to join and order its letters; without it Arabic names come out scrambled
+  try { maplibregl.setRTLTextPlugin('https://unpkg.com/@mapbox/mapbox-gl-rtl-text@0.2.3/mapbox-gl-rtl-text.min.js', false)?.catch?.(() => {}); } catch {}
+  let style = rasterStyle(night);
+  try { // fetch the sharp vector style ourselves so a refusal falls back cleanly and labels can be set to English first
+    const r = await fetch(`https://api.tomtom.com/maps/orbis/assets/styles/0.*/style?key=${encodeURIComponent(key)}&apiVersion=1&map=basic_street-${t}&trafficFlow=flow_relative-${t}&trafficIncidents=incidents_${t}`);
+    if (!r.ok) throw new Error('style ' + r.status);
+    style = englishLabels(await r.json()); vector = true;
+  } catch { toast('Using the basic map: the sharp map is not available with this key.', 5000); }
+  map = new maplibregl.Map({ container: 'map', center: [55.27, 25.2], zoom: 10, attributionControl: { compact: true }, style });
+  map.on('style.load', addOverlay);
   const el = document.createElement('div'); el.className = 'me';
   el.innerHTML = '<svg viewBox="0 0 34 34"><circle cx="17" cy="17" r="15" fill="#2f7cf6" stroke="#fff" stroke-width="3"/><path d="M17 7l7 16-7-4-7 4z" fill="#fff"/></svg>';
   marker = new maplibregl.Marker({ element: el, rotationAlignment: 'map', pitchAlignment: 'viewport' }).setLngLat([55.27, 25.2]).addTo(map);
@@ -260,6 +298,7 @@ function drawRoutes(list, chosen) {
   const r = list[chosen];
   if (r) {
     for (const j of r.jams) if (j.i1 > j.i0) feats.push(f('jam', r.pts.slice(j.i0, j.i1 + 1), { mag: j.mag }));
+    for (const c of routeCams(r)) feats.push({ type: 'Feature', properties: { kind: 'cam' }, geometry: { type: 'Point', coordinates: c.pos } });
     feats.push({ type: 'Feature', properties: { kind: 'pin' }, geometry: { type: 'Point', coordinates: r.pts[r.pts.length - 1] } });
   }
   map.getSource('routes')?.setData({ type: 'FeatureCollection', features: feats });
@@ -323,7 +362,8 @@ function pick(i) {
     const b = document.createElement('button'); b.className = 'route'; b.type = 'button'; b.setAttribute('aria-pressed', j === i);
     const t = document.createElement('b'); t.textContent = fmtDur(r.time);
     const d = document.createElement('small');
-    d.textContent = fmtDist(r.len) + (r.delay > 60 ? ' · +' + fmtDur(r.delay) + ' traffic' : ' · clear') + (j && r.time > routes[0].time ? ' · ' + fmtDur(r.time - routes[0].time) + ' slower' : '');
+    d.textContent = fmtDist(r.len) + (r.delay > 60 ? ' · +' + fmtDur(r.delay) + ' traffic' : ' · clear') + (j && r.time > routes[0].time ? ' · ' + fmtDur(r.time - routes[0].time) + ' slower' : '')
+      + (routeCams(r).length ? ' · 📷 ' + routeCams(r).length : '');
     d.className = r.delay > 60 ? 'delay' : 'good';
     b.append(t, d); b.onclick = () => pick(j); return b;
   }));
@@ -423,6 +463,16 @@ function onFix(p, head, spd) {
   const ji = nav.jams.findIndex(j => j.a > nav.along && j.a - nav.along < 1500 && j.delay >= 120);
   if (ji >= 0 && once('j' + ji)) say(`Traffic ahead. About ${fmtDur(nav.jams[ji].delay)} delay.`);
 
+  // fixed speed cameras: speak once on approach, then count the distance down on screen
+  const warnAt = Math.max(500, speed * 20); let nextCam = null;
+  routeCams(nav).forEach((c, i) => {
+    const d = c.along - nav.along; if (d <= 0 || d > 1000) return;
+    nextCam ??= d;
+    const v = Math.min(c.v || Infinity, lim || Infinity); // camera's own tag and the road's limit can disagree: say the lower
+    if (d <= warnAt && once('c' + i)) say('Speed camera ahead' + (Number.isFinite(v) ? `. The limit is ${v}.` : '.'));
+  });
+  $('cam').hidden = !nextCam; if (nextCam) $('cam').textContent = '📷 ' + fmtDist(nextCam);
+
   const si = nav.steps.findIndex(s => s.off > nav.along - 10), step = nav.steps[si];
   if (step) {
     const d = Math.max(0, step.off - nav.along);
@@ -431,12 +481,15 @@ function onFix(p, head, spd) {
     if (d <= near) { if (once('n' + si)) say(step.msg); }
     else if (d <= far && once('f' + si)) say('In ' + fmtDist(d) + ', ' + step.msg);
   }
-  if (follow) map.easeTo({ center: pos, zoom: speed > 22 ? 15.5 : 16.8, pitch: 55, bearing: heading ?? map.getBearing(), duration: 900 });
+  // the basic picture map has its names baked in, so keep it flat and north-up or they turn sideways and upside down
+  if (follow) map.easeTo({ center: pos, zoom: speed > 22 ? 15.5 : 16.8, pitch: vector ? 55 : 0, bearing: vector ? heading ?? map.getBearing() : 0, duration: 900 });
 }
 
 // ---------- boot ----------
-function boot() {
-  initMap();
+async function boot() {
+  await initMap();
+  // camera list ships next to the page; the app works without it, just with no camera alerts
+  fetch('cams.json').then(r => r.ok ? r.json() : []).then(l => { cams = Array.isArray(l) ? l : []; }).catch(() => { cams = []; });
   if (!('geolocation' in navigator)) return toast('This browser has no location support.', 8000);
   let first = true;
   navigator.geolocation.watchPosition(g => {
