@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tariq – UAE traffic navigation</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0b1220">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+*{box-sizing:border-box}
+html,body,#map{margin:0;height:100%;font:16px system-ui,sans-serif;color:#e8eefc;background:#0b1220}
+.card{position:fixed;left:10px;right:10px;background:#111a2ecc;backdrop-filter:blur(10px);border-radius:16px;padding:12px;z-index:5;box-shadow:0 4px 20px #0008}
+#top{top:calc(10px + env(safe-area-inset-top))}
+#bottom{bottom:calc(10px + env(safe-area-inset-bottom));max-height:55%;overflow:auto}
+input[type=search],input[type=text]{width:100%;padding:13px;border-radius:12px;border:1px solid #2b3a5c;background:#0b1220;color:inherit;font-size:17px}
+button{font:inherit;color:inherit;border:0;border-radius:12px;padding:13px 16px;background:#24345a;cursor:pointer}
+button.go{background:#2f7cf6;font-weight:600}
+button.stop{background:#d0433b;font-weight:600}
+button:focus-visible,input:focus-visible,.item:focus-visible{outline:3px solid #8ab4ff}
+.item{display:block;width:100%;text-align:left;background:none;padding:11px 6px;border-radius:8px;border-bottom:1px solid #22304f}
+.item small{display:block;color:#9fb0d0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.route{flex:1;min-width:95px;text-align:left;border:2px solid transparent}
+.route[aria-pressed=true]{border-color:#2f7cf6;background:#1b2b52}
+.route b{font-size:20px;display:block}
+.delay{color:#ffb454}.good{color:#5fd38d}
+#banner b{font-size:22px;display:block}
+#banner span{font-size:28px;font-weight:700;color:#8ab4ff}
+#toast{position:fixed;left:50%;top:45%;transform:translateX(-50%);background:#000c;padding:10px 16px;border-radius:10px;z-index:9;max-width:85%;text-align:center}
+#keybox{position:fixed;inset:0;background:#0b1220;z-index:20;padding:24px;display:flex;flex-direction:column;gap:14px;justify-content:center}
+#keybox a{color:#8ab4ff}
+[hidden]{display:none!important}
+.me{width:22px;height:22px;border-radius:50%;background:#2f7cf6;border:3px solid #fff;box-shadow:0 0 0 6px #2f7cf644}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="top" class="card">
+  <div id="searchbox">
+    <input id="q" type="search" placeholder="Where to?" aria-label="Destination" autocomplete="off">
+    <div id="results"></div>
+  </div>
+  <div id="banner" hidden aria-live="polite"><span id="bdist"></span><b id="bmsg"></b></div>
+</div>
+
+<div id="bottom" class="card" hidden>
+  <div id="preview">
+    <b id="destname"></b>
+    <div class="row" id="routes"></div>
+    <div class="row">
+      <label><input type="checkbox" id="tolls"> Avoid tolls (Salik / Darb)</label>
+    </div>
+    <div class="row">
+      <button id="best">Best time to leave</button>
+      <button id="sim">Simulate</button>
+      <button id="cancel">Cancel</button>
+      <button id="start" class="go" style="flex:1">Start</button>
+    </div>
+    <div id="bestout" aria-live="polite"></div>
+  </div>
+  <div id="navbar" hidden>
+    <div class="row" style="margin:0">
+      <div style="flex:1"><b id="eta" style="font-size:22px"></b><br><small id="rem"></small></div>
+      <button id="mute" aria-pressed="false">Voice on</button>
+      <button id="end" class="stop">End</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" hidden role="status"></div>
+
+<form id="keybox" hidden>
+  <h2>One-time setup</h2>
+  <p>Paste your free TomTom API key. It is saved only on this phone.
+     Get one at <a href="https://developer.tomtom.com/" target="_blank" rel="noopener">developer.tomtom.com</a>.</p>
+  <input id="keyin" type="text" aria-label="TomTom API key" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button class="go">Save</button>
+</form>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = { // storage can be missing or throw (private mode)
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)) } catch {} }
+};
+
+// ---------- pure helpers ----------
+const R = Math.PI / 180;
+function hav(a, b) { // metres between [lon,lat] pairs
+  const dLat = (b[1] - a[1]) * R, dLon = (b[0] - a[0]) * R;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[1] * R) * Math.cos(b[1] * R) * Math.sin(dLon / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(h));
+}
+function cumulative(pts) { const c = [0]; for (let i = 1; i < pts.length; i++) c.push(c[i - 1] + hav(pts[i - 1], pts[i])); return c; }
+// Closest spot on the route: how far off it we are, and how far along it.
+function nearest(pts, cum, p, from = 0, win = pts.length) {
+  const k = Math.cos(p[1] * R), X = a => [(a[0] - p[0]) * k * 111320, (a[1] - p[1]) * 110540];
+  let best = { dist: Infinity, idx: from, along: cum[from] };
+  const end = Math.min(pts.length - 1, from + win);
+  for (let i = Math.max(0, from - 3); i < end; i++) {
+    const a = X(pts[i]), b = X(pts[i + 1]), dx = b[0] - a[0], dy = b[1] - a[1], L = dx * dx + dy * dy;
+    const t = L ? Math.max(0, Math.min(1, -(a[0] * dx + a[1] * dy) / L)) : 0;
+    const d = Math.hypot(a[0] + t * dx, a[1] + t * dy);
+    if (d < best.dist) best = { dist: d, idx: i, along: cum[i] + t * (cum[i + 1] - cum[i]) };
+  }
+  return best;
+}
+function pointAt(pts, cum, along) { // position + compass heading at a distance along the route
+  let i = cum.findIndex(c => c > along); if (i < 1) i = i < 0 ? pts.length - 1 : 1;
+  const a = pts[i - 1], b = pts[i], t = Math.min(1, (along - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1));
+  const head = (Math.atan2((b[0] - a[0]) * Math.cos(a[1] * R), b[1] - a[1]) / R + 360) % 360;
+  return { pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], head };
+}
+const fmtDur = s => { const m = Math.round(s / 60); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; };
+const fmtDist = m => m >= 1000 ? (m / 1000).toFixed(m < 10000 ? 1 : 0) + ' km' : Math.max(10, Math.round(m / 10) * 10) + ' m';
+const clock = s => new Date(Date.now() + s * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+if (location.hash === '#test') { // self-check: open index.html#test and read the console
+  const pts = [[55.27, 25.2], [55.28, 25.2], [55.29, 25.2]], cum = cumulative(pts);
+  const n = nearest(pts, cum, [55.275, 25.2002]);
+  console.assert(Math.abs(n.dist - 22) < 3, 'off-route distance', n.dist);
+  console.assert(Math.abs(n.along - cum[1] / 2) < 5, 'progress', n.along);
+  const p = pointAt(pts, cum, cum[2] * 0.75);
+  console.assert(Math.abs(p.pos[0] - 55.285) < 1e-4 && Math.abs(p.head - 90) < 1, 'pointAt', p);
+  console.assert(fmtDur(3900) === '1 h 5 min' && fmtDist(1234) === '1.2 km', 'format');
+  console.log('selftest done');
+}
+
+// ---------- state ----------
+let key = store.get('ttkey', ''), map, marker;
+let pos = null, heading = null, speed = 0;
+let dest = null, routes = [], sel = 0, nav = null, muted = false, simTimer = null, wake = null;
+
+function toast(msg, ms = 3500) { const t = $('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => t.hidden = true, ms); }
+function say(msg) {
+  if (muted || !('speechSynthesis' in window)) return;
+  const u = new SpeechSynthesisUtterance(msg); u.lang = 'en-GB'; speechSynthesis.speak(u);
+}
+
+// ---------- TomTom ----------
+async function tt(path, params) {
+  const r = await fetch('https://api.tomtom.com' + path + '?' + new URLSearchParams({ key, ...params }));
+  if (r.status === 403 || r.status === 401) throw new Error('TomTom key was rejected. Reload to enter it again.');
+  if (r.status === 429) throw new Error('TomTom daily free limit reached.');
+  if (!r.ok) throw new Error('TomTom error ' + r.status);
+  return r.json();
+}
+async function search(q) {
+  const p = { countrySet: 'AE', limit: 6, typeahead: 'true', language: 'en-GB' };
+  if (pos) { p.lon = pos[0]; p.lat = pos[1]; }
+  const j = await tt('/search/2/search/' + encodeURIComponent(q) + '.json', p);
+  return j.results.map(r => ({ name: r.poi?.name || r.address.freeformAddress, sub: r.address.freeformAddress, pos: [r.position.lon, r.position.lat] }));
+}
+async function getRoutes(from, to, { alts = 2, minutesAhead = 0, head = null } = {}) {
+  const p = { traffic: 'true', routeType: 'fastest', instructionsType: 'text', language: 'en-GB', maxAlternatives: alts };
+  if ($('tolls').checked) p.avoid = 'tollRoads';
+  if (minutesAhead) p.departAt = new Date(Date.now() + minutesAhead * 60000).toISOString().slice(0, 19) + 'Z';
+  if (Number.isFinite(head)) p.vehicleHeading = Math.round(head) % 360;
+  const j = await tt(`/routing/1/calculateRoute/${from[1]},${from[0]}:${to[1]},${to[0]}/json`, p);
+  return j.routes.map(r => {
+    const pts = r.legs.flatMap(l => l.points.map(q => [q.longitude, q.latitude]));
+    return { pts, cum: cumulative(pts), len: r.summary.lengthInMeters, time: r.summary.travelTimeInSeconds,
+      delay: r.summary.trafficDelayInSeconds || 0,
+      steps: (r.guidance?.instructions || []).map(i => ({ off: i.routeOffsetInMeters, msg: i.message })) };
+  });
+}
+
+// ---------- map ----------
+function initMap() {
+  const night = matchMedia('(prefers-color-scheme: dark)').matches;
+  const tiles = u => ({ type: 'raster', tiles: [`https://api.tomtom.com/${u}/{z}/{x}/{y}.png?key=${encodeURIComponent(key)}`], tileSize: 256, attribution: '© TomTom' });
+  map = new maplibregl.Map({
+    container: 'map', center: [55.27, 25.2], zoom: 10, attributionControl: { compact: true },
+    style: { version: 8, sources: {
+        base: tiles('map/1/tile/basic/' + (night ? 'night' : 'main')),
+        flow: tiles('traffic/map/4/tile/flow/relative0'),
+        inc: tiles('traffic/map/4/tile/incidents/s3'),
+        routes: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+      layers: [
+        { id: 'base', type: 'raster', source: 'base' },
+        { id: 'flow', type: 'raster', source: 'flow' },
+        { id: 'inc', type: 'raster', source: 'inc' },
+        { id: 'alt', type: 'line', source: 'routes', filter: ['!', ['get', 'sel']], layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#8892a8', 'line-width': 6, 'line-opacity': .8 } },
+        { id: 'sel', type: 'line', source: 'routes', filter: ['get', 'sel'], layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#2f7cf6', 'line-width': 8, 'line-opacity': .75 } }] }
+  });
+  const el = document.createElement('div'); el.className = 'me';
+  marker = new maplibregl.Marker({ element: el }).setLngLat([55.27, 25.2]).addTo(map);
+  map.on('click', 'alt', e => { const i = e.features[0].properties.i; if (!nav) pick(i); });
+}
+function drawRoutes(list, chosen) {
+  map.getSource('routes')?.setData({ type: 'FeatureCollection', features: list.map((r, i) => (
+    { type: 'Feature', properties: { sel: i === chosen, i }, geometry: { type: 'LineString', coordinates: r.pts } })) });
+}
+
+// ---------- search + preview ----------
+function showItems(items) {
+  const box = $('results'); box.replaceChildren();
+  for (const it of items) {
+    const b = document.createElement('button'); b.className = 'item'; b.type = 'button';
+    b.append(it.name); const s = document.createElement('small'); s.textContent = it.sub; b.append(s);
+    b.onclick = () => choose(it); box.append(b);
+  }
+}
+let searchT;
+$('q').oninput = e => {
+  clearTimeout(searchT); const q = e.target.value.trim();
+  if (q.length < 3) return showItems(q ? [] : store.get('recent', []));
+  searchT = setTimeout(() => search(q).then(showItems).catch(err => toast(err.message)), 350);
+};
+$('q').onfocus = () => { if (!$('q').value) showItems(store.get('recent', [])); };
+
+async function choose(place) {
+  if (!pos) return toast('Still waiting for your GPS location. Allow location access and try again.');
+  dest = place; showItems([]); $('q').value = place.name; $('q').blur();
+  store.set('recent', [place, ...store.get('recent', []).filter(r => r.name !== place.name)].slice(0, 6));
+  await preview();
+}
+async function preview() {
+  try {
+    toast('Checking traffic…');
+    routes = await getRoutes(pos, dest.pos, { head: heading });
+    routes.sort((a, b) => a.time - b.time);
+    $('destname').textContent = dest.name; $('bestout').replaceChildren();
+    $('bottom').hidden = false; $('preview').hidden = false; $('navbar').hidden = true;
+    pick(0);
+    const b = new maplibregl.LngLatBounds(); routes[0].pts.forEach(p => b.extend(p));
+    map.fitBounds(b, { padding: { top: 140, bottom: 300, left: 40, right: 40 } });
+  } catch (e) { toast(e.message, 6000); }
+}
+function pick(i) {
+  sel = i; drawRoutes(routes, i);
+  $('routes').replaceChildren(...routes.map((r, j) => {
+    const b = document.createElement('button'); b.className = 'route'; b.type = 'button'; b.setAttribute('aria-pressed', j === i);
+    const t = document.createElement('b'); t.textContent = fmtDur(r.time);
+    const d = document.createElement('small');
+    d.textContent = fmtDist(r.len) + (r.delay > 60 ? ' · +' + fmtDur(r.delay) + ' traffic' : ' · clear');
+    d.className = r.delay > 60 ? 'delay' : 'good';
+    b.append(t, d); b.onclick = () => pick(j); return b;
+  }));
+}
+$('tolls').onchange = () => dest && !nav && preview();
+$('cancel').onclick = reset;
+
+// "Better than Waze" bit: uses TomTom's traffic forecast to say whether waiting beats leaving now.
+$('best').onclick = async () => {
+  const out = $('bestout'); out.textContent = 'Checking the next hour…';
+  try {
+    const offs = [0, 15, 30, 45, 60];
+    const res = await Promise.all(offs.map(m => getRoutes(pos, dest.pos, { alts: 0, minutesAhead: m }).then(r => r[0].time)));
+    const min = Math.min(...res);
+    out.replaceChildren(...offs.map((m, i) => {
+      const d = document.createElement('div'); d.className = res[i] === min ? 'good' : '';
+      d.textContent = `${m ? 'Leave in ' + m + ' min' : 'Leave now'}: ${fmtDur(res[i])} drive, arrive ${clock(m * 60 + res[i])}` + (res[i] === min ? '  ← shortest drive' : '');
+      return d;
+    }));
+  } catch (e) { out.textContent = e.message; }
+};
+
+// ---------- navigation ----------
+function setNav(route) {
+  nav = { ...route, idx: 0, along: 0, off: 0, said: {}, busy: false, timer: nav?.timer };
+  drawRoutes([route], 0);
+}
+async function startNav(simulate) {
+  setNav(routes[sel]);
+  $('preview').hidden = true; $('navbar').hidden = false; $('searchbox').hidden = true; $('banner').hidden = false;
+  say('Starting route. ' + fmtDur(nav.time) + ' to ' + dest.name);
+  try { wake = await navigator.wakeLock?.request('screen'); } catch {}
+  nav.timer = setInterval(refresh, 120000); // re-check traffic every 2 minutes
+  if (simulate) {
+    let along = 0;
+    simTimer = setInterval(() => { along += 25; const p = pointAt(nav.pts, nav.cum, along); onFix(p.pos, p.head, 25); }, 1000);
+  } else if (pos) onFix(pos, heading, speed);
+}
+$('start').onclick = () => startNav(false);
+$('sim').onclick = () => startNav(true);
+$('end').onclick = reset;
+$('mute').onclick = e => { muted = !muted; e.target.textContent = muted ? 'Voice off' : 'Voice on'; e.target.setAttribute('aria-pressed', muted); if (muted) speechSynthesis?.cancel(); };
+
+function reset() {
+  clearInterval(nav?.timer); clearInterval(simTimer); simTimer = null; nav = null; dest = null; routes = [];
+  wake?.release?.().catch(() => {}); wake = null;
+  drawRoutes([], 0); $('bottom').hidden = true; $('banner').hidden = true; $('searchbox').hidden = false; $('q').value = '';
+  map.easeTo({ pitch: 0, bearing: 0, zoom: 13 });
+}
+
+// Ask TomTom again from where we are now; adopt whatever is fastest under current traffic.
+async function refresh(reason) {
+  if (!nav || nav.busy) return; nav.busy = true;
+  try {
+    const left = nav.len - nav.along;
+    const [r] = await getRoutes(pos, dest.pos, { alts: 0, head: heading });
+    if (!nav) return;
+    if (reason) say(reason);
+    else if (Math.abs(r.len - left) > 300) say('Traffic has changed. Taking a faster route.'); // different road, not just a new time
+    setNav(r);
+  } catch (e) { toast(e.message); } finally { if (nav) nav.busy = false; }
+}
+
+function onFix(p, head, spd) {
+  pos = p; if (Number.isFinite(head)) heading = head; speed = spd || 0;
+  marker?.setLngLat(pos);
+  if (!nav) return;
+  const n = nearest(nav.pts, nav.cum, pos, nav.idx, 400);
+  if (n.dist > 60) { if (++nav.off >= 3) { nav.off = 0; refresh('Recalculating.'); } }
+  else { nav.off = 0; nav.idx = n.idx; nav.along = n.along; }
+
+  const left = nav.len - nav.along;
+  if (left < 40) { say('You have arrived.'); toast('You have arrived'); return reset(); }
+  // shortcut: remaining time is scaled by distance, not per-road speeds; corrected at each 2-minute traffic refresh
+  const rem = nav.time * left / nav.len;
+  $('eta').textContent = 'Arrive ' + clock(rem); $('rem').textContent = fmtDur(rem) + ' · ' + fmtDist(left);
+
+  const si = nav.steps.findIndex(s => s.off > nav.along - 10), step = nav.steps[si];
+  if (step) {
+    const d = Math.max(0, step.off - nav.along);
+    $('bdist').textContent = fmtDist(d); $('bmsg').textContent = step.msg;
+    const far = Math.max(300, speed * 20), near = Math.max(60, speed * 5); // warn earlier at motorway speed
+    if (d <= near && nav.said[si] !== 2) { nav.said[si] = 2; say(step.msg); }
+    else if (d <= far && d > near && !nav.said[si]) { nav.said[si] = 1; say('In ' + fmtDist(d) + ', ' + step.msg); }
+  }
+  map.easeTo({ center: pos, zoom: 16.5, pitch: 50, bearing: heading ?? map.getBearing(), duration: 900 });
+}
+
+// ---------- boot ----------
+function boot() {
+  initMap();
+  if (!('geolocation' in navigator)) return toast('This browser has no location support.', 8000);
+  let first = true;
+  navigator.geolocation.watchPosition(g => {
+    if (simTimer) return; // ignore real GPS while simulating
+    onFix([g.coords.longitude, g.coords.latitude], g.coords.heading, g.coords.speed);
+    if (first) { first = false; map.jumpTo({ center: pos, zoom: 14 }); }
+  }, e => toast(e.code === 1 ? 'Location is blocked. Allow it in the browser settings.' : 'Waiting for GPS…'),
+  { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+  // the screen lock is dropped whenever the page is hidden, so take it again on return
+  document.addEventListener('visibilitychange', async () => {
+    if (nav && document.visibilityState === 'visible') { try { wake = await navigator.wakeLock?.request('screen'); } catch {} }
+  });
+}
+if (key) boot(); else {
+  $('keybox').hidden = false;
+  $('keybox').onsubmit = e => {
+    e.preventDefault(); const v = $('keyin').value.trim();
+    if (!/^[A-Za-z0-9]{20,64}$/.test(v)) return toast('That does not look like a TomTom key.');
+    key = v; store.set('ttkey', v); $('keybox').hidden = true; boot();
+  };
+}
+</script>
+</body>
+</html>
